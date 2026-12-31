@@ -1,0 +1,1 @@
+-keep class com.xl6.blackdiamond.launcher.LiveCarCanvasView { *; }
