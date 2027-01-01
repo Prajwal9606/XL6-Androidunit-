@@ -7,6 +7,9 @@ on:
       - main
       - master
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -50,3 +53,17 @@ jobs:
           name: XL6-BlackDiamond-Launcher-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Release APK asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="build-${GITHUB_RUN_NUMBER}"
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk" --clobber
+          else
+            gh release create "$tag" "$apk" \
+              --title "XL6 Black Diamond APK Build ${GITHUB_RUN_NUMBER}" \
+              --notes "Automated APK build from commit ${GITHUB_SHA}."
+          fi
