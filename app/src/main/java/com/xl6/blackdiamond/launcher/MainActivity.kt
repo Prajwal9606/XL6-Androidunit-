@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.format.DateFormat
 import android.view.KeyEvent
 import android.view.View
 import android.widget.EditText
@@ -58,19 +59,23 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private var currentSpeedKmh: Float = 0f
     private var activeDoorOpen: String? = null
     private var demoStateIndex: Int = 0
+    private var gpsActive: Boolean = false
 
     // Listens for Maruti Suzuki CAN-bus door broadcasts on T100/Allwinner head units
     private val canDoorReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val door = intent.getStringExtra("door")
-                ?: when {
-                    intent.getBooleanExtra("fl", false) -> "FL"
-                    intent.getBooleanExtra("fr", false) -> "FR"
-                    intent.getBooleanExtra("rl", false) -> "RL"
-                    intent.getBooleanExtra("rr", false) -> "RR"
-                    intent.getBooleanExtra("boot", false) -> "BOOT"
-                    else -> null
-                }
+            val rawDoor = intent.getStringExtra("door")
+                ?.trim()
+                ?.uppercase(Locale.ROOT)
+            val door = when {
+                !rawDoor.isNullOrEmpty() && rawDoor !in setOf("NONE", "CLOSED", "OK", "OFF") -> rawDoor
+                intent.getBooleanExtra("fl", false) -> "FL"
+                intent.getBooleanExtra("fr", false) -> "FR"
+                intent.getBooleanExtra("rl", false) -> "RL"
+                intent.getBooleanExtra("rr", false) -> "RR"
+                intent.getBooleanExtra("boot", false) -> "BOOT"
+                else -> null
+            }
             activeDoorOpen = door
             updateCarVisuals()
         }
@@ -79,7 +84,8 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private val clockRunnable = object : Runnable {
         override fun run() {
             val now = Date()
-            tvClock.text = SimpleDateFormat("hh:mm", Locale.getDefault()).format(now)
+            val timePattern = if (DateFormat.is24HourFormat(this@MainActivity)) "HH:mm" else "hh:mm"
+            tvClock.text = SimpleDateFormat(timePattern, Locale.getDefault()).format(now)
             tvDate.text = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(now)
             updateCarVisuals()
             handler.postDelayed(this, 2000L)
@@ -203,18 +209,24 @@ class MainActivity : AppCompatActivity(), LocationListener {
             }
             tvDoorBanner.text = doorName
             tvDoorBanner.visibility = View.VISIBLE
-            tvStatusSub.text = "PARKED"
+            tvStatusSub.text = if (currentSpeedKmh >= 3f) "MOVING • DOOR OPEN" else "PARKED"
             tvMode.text = "ALERT"
             tvLightsPill.text = "DOOR OPEN"
         } else {
             tvDoorBanner.visibility = View.GONE
-            tvStatusSub.text = if (lightsOn) "DRIVING • LIGHTS ON" else "GPS ACTIVE"
+            val gpsLabel = if (gpsActive) "GPS ACTIVE" else "GPS STANDBY"
+            tvStatusSub.text = if (lightsOn) "DRIVING • LIGHTS ON" else gpsLabel
             tvMode.text = if (lightsOn) "NIGHT" else "CITY"
             tvLightsPill.text = if (lightsOn) "LIGHTS ON" else "LIGHTS AUTO"
         }
     }
 
     private fun playBootSequence() {
+        handler.removeCallbacks(hideBootRunnable)
+        bootOverlay.animate().cancel()
+        ivBootLogo.animate().cancel()
+        tvBootSubtitle.animate().cancel()
+
         bootOverlay.visibility = View.VISIBLE
         bootOverlay.alpha = 1f
         ivBootLogo.alpha = 0f
@@ -243,7 +255,6 @@ class MainActivity : AppCompatActivity(), LocationListener {
         // Start Suzuki Airlines deep male voice
         voiceManager.playWelcomeVoice()
 
-        handler.removeCallbacks(hideBootRunnable)
         handler.postDelayed(hideBootRunnable, 8200L)
     }
 
@@ -251,10 +262,18 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     private fun hideBootSequence() {
         handler.removeCallbacks(hideBootRunnable)
+        voiceManager.stop()
+        bootOverlay.animate().cancel()
+        ivBootLogo.animate().cancel()
+        tvBootSubtitle.animate().cancel()
         bootOverlay.animate()
             .alpha(0f)
             .setDuration(550L)
-            .withEndAction { bootOverlay.visibility = View.GONE }
+            .withEndAction {
+                if (!isFinishing && !isDestroyed) {
+                    bootOverlay.visibility = View.GONE
+                }
+            }
             .start()
     }
 
@@ -286,19 +305,31 @@ class MainActivity : AppCompatActivity(), LocationListener {
                     }
                     1 -> playBootSequence()
                     2 -> {
-                        prefs.voiceMode = if (prefs.voiceMode == "mute") "default" else "mute"
+                        if (prefs.voiceMode == "mute") {
+                            prefs.voiceMode = prefs.lastActiveVoiceMode
+                        } else {
+                            prefs.lastActiveVoiceMode = prefs.voiceMode
+                            prefs.voiceMode = "mute"
+                        }
                         Toast.makeText(this, "Boot Voice: ${prefs.voiceMode}", Toast.LENGTH_SHORT).show()
                     }
                     3 -> {
                         val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                             type = "audio/*"
                         }
-                        startActivityForResult(picker, REQ_PICK_VOICE)
+                        runCatching {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(picker, REQ_PICK_VOICE)
+                        }.onFailure {
+                            Toast.makeText(this, "No audio file picker available on this unit.", Toast.LENGTH_SHORT).show()
+                        }
                     }
                     4 -> showCustomTtsDialog()
                     5 -> {
                         prefs.voiceMode = "default"
+                        prefs.lastActiveVoiceMode = "default"
                         prefs.customVoiceUri = null
                         Toast.makeText(this, "Restored Suzuki Airlines deep male voice", Toast.LENGTH_SHORT).show()
                     }
@@ -325,6 +356,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
             .setPositiveButton("Save & Test") { _, _ ->
                 prefs.customTtsText = et.text.toString().ifBlank { "Welcome aboard Suzuki Airlines." }
                 prefs.voiceMode = "tts"
+                prefs.lastActiveVoiceMode = "tts"
                 playBootSequence()
             }
             .setNegativeButton("Cancel", null)
@@ -341,6 +373,7 @@ class MainActivity : AppCompatActivity(), LocationListener {
             }
             prefs.customVoiceUri = uri.toString()
             prefs.voiceMode = "file"
+            prefs.lastActiveVoiceMode = "file"
             Toast.makeText(this, "Custom boot voice saved!", Toast.LENGTH_SHORT).show()
             playBootSequence()
         }
@@ -354,47 +387,60 @@ class MainActivity : AppCompatActivity(), LocationListener {
             addAction("com.xyauto.canbus.door")
             addAction("com.ts.canbus.door")
         }
-        registerReceiver(canDoorReceiver, filter)
+        ContextCompat.registerReceiver(this, canDoorReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
     }
 
     private fun sendMediaKey(keyCode: Int) {
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        runCatching {
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun startGpsIfPermitted() {
         val ok = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!ok) {
+            gpsActive = false
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), 1001)
             return
         }
-        runCatching {
-            locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0.5f, this)
-        }
+        val lm = locationManager ?: return
+        gpsActive = runCatching {
+            lm.removeUpdates(this)
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0.5f, this)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1001 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             startGpsIfPermitted()
+            updateCarVisuals()
         }
     }
 
     override fun onLocationChanged(location: Location) {
         val prev = lastLocation
-        if (prev != null && location.accuracy < 35f) {
+        if (prev != null && location.hasAccuracy() && location.accuracy < 35f) {
             val d = prev.distanceTo(location)
             if (d in 1.5f..500f) tripMeters += d
         }
         lastLocation = location
-        currentSpeedKmh = location.speed * 3.6f
+        currentSpeedKmh = if (location.hasSpeed() && location.speed > 0.5f) location.speed * 3.6f else 0f
+        gpsActive = true
         tvTrip.text = String.format(Locale.getDefault(), "%.1f km", tripMeters / 1000f)
         updateCarVisuals()
     }
 
     override fun onResume() {
         super.onResume()
+        handler.removeCallbacks(clockRunnable)
         handler.post(clockRunnable)
     }
 
@@ -405,9 +451,13 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        handler.removeCallbacksAndMessages(null)
+        bootOverlay.animate().cancel()
+        ivBootLogo.animate().cancel()
+        tvBootSubtitle.animate().cancel()
         voiceManager.stop()
         runCatching { unregisterReceiver(canDoorReceiver) }
-        locationManager?.removeUpdates(this)
+        runCatching { locationManager?.removeUpdates(this) }
     }
 
     @Deprecated("Deprecated in Java")

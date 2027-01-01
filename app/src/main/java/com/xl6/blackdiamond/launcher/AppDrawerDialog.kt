@@ -1,5 +1,6 @@
 package com.xl6.blackdiamond.launcher
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
@@ -18,6 +19,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import java.util.Locale
 
 data class AppEntry(val label: String, val packageName: String, val icon: Drawable)
 
@@ -41,7 +43,13 @@ class AppDrawerDialog(
         allApps = loadApps()
         adapter = AppGridAdapter(
             items = allApps,
-            onClick = { PackageResolver.launchPackage(context, it.packageName); dismiss() },
+            onClick = {
+                if (PackageResolver.launchPackage(context, it.packageName)) {
+                    dismiss()
+                } else {
+                    Toast.makeText(context, "Unable to launch ${it.label}", Toast.LENGTH_SHORT).show()
+                }
+            },
             onLongClick = { showAssignDialog(it) }
         )
         rv.layoutManager = GridLayoutManager(context, 6)
@@ -50,8 +58,9 @@ class AppDrawerDialog(
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                val q = s?.toString()?.trim()?.lowercase().orEmpty()
-                adapter.update(if (q.isEmpty()) allApps else allApps.filter { it.label.lowercase().contains(q) })
+                val locale = Locale.getDefault()
+                val q = s?.toString()?.trim()?.lowercase(locale).orEmpty()
+                adapter.update(if (q.isEmpty()) allApps else allApps.filter { it.label.lowercase(locale).contains(q) })
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -59,14 +68,17 @@ class AppDrawerDialog(
 
     private fun loadApps(): List<AppEntry> {
         val pm = context.packageManager
+        val locale = Locale.getDefault()
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         return pm.queryIntentActivities(intent, 0)
             .filter { it.activityInfo.packageName != context.packageName }
             .map { AppEntry(it.loadLabel(pm).toString(), it.activityInfo.packageName, it.loadIcon(pm)) }
-            .sortedBy { it.label.lowercase() }
+            .sortedBy { it.label.lowercase(locale) }
     }
 
     private fun showAssignDialog(app: AppEntry) {
+        val hostActivity = ownerActivity ?: (context as? Activity)
+        if (hostActivity != null && (hostActivity.isFinishing || hostActivity.isDestroyed)) return
         val labels = arrayOf("Bind to Phone", "Bind to Maps", "Bind to Radio", "Bind to Music")
         val keys = arrayOf(LauncherPrefs.SLOT_CALL, LauncherPrefs.SLOT_NAV, LauncherPrefs.SLOT_RADIO, LauncherPrefs.SLOT_MUSIC)
         AlertDialog.Builder(context)

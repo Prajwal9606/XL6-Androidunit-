@@ -23,6 +23,12 @@ class LauncherPrefs(context: Context) {
         get() = prefs.getString("voice_mode", "default") ?: "default"
         set(v) = prefs.edit().putString("voice_mode", v).apply()
 
+    var lastActiveVoiceMode: String
+        get() = prefs.getString("last_active_voice_mode", "default") ?: "default"
+        set(v) {
+            if (v != "mute") prefs.edit().putString("last_active_voice_mode", v).apply()
+        }
+
     var customVoiceUri: String?
         get() = prefs.getString("custom_voice_uri", null)
         set(v) = prefs.edit().putString("custom_voice_uri", v).apply()

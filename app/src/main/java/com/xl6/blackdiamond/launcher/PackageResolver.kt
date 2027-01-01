@@ -70,6 +70,7 @@ object PackageResolver {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (runCatching { context.startActivity(i); true }.getOrDefault(false)) return
         }
+        Toast.makeText(context, "Unable to open Hotspot settings on this unit.", Toast.LENGTH_SHORT).show()
     }
 
     fun launchPackage(context: Context, packageName: String): Boolean {
@@ -79,11 +80,14 @@ object PackageResolver {
     }
 
     private fun findByKeyword(pm: PackageManager, keywords: List<String>): String? {
+        val tokenRegex = Regex("[._\\s\\-]+")
         val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
         for (ri in apps) {
             val pkg = ri.activityInfo.packageName.lowercase()
-            val lbl = ri.loadLabel(pm).toString().lowercase()
-            if (pkg != "com.xl6.blackdiamond.launcher" && keywords.any { pkg.contains(it) || lbl.contains(it) }) {
+            if (pkg == "com.xl6.blackdiamond.launcher") continue
+            val pkgTokens = pkg.split(tokenRegex)
+            val lblTokens = ri.loadLabel(pm).toString().lowercase().split(tokenRegex)
+            if (keywords.any { kw -> pkgTokens.any { it == kw } || lblTokens.any { it == kw } }) {
                 return ri.activityInfo.packageName
             }
         }

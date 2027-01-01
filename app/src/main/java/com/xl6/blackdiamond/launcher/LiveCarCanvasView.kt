@@ -23,9 +23,13 @@ class LiveCarCanvasView @JvmOverloads constructor(
     private var lastFrameMs: Long = System.currentTimeMillis()
 
     private val clipPath = Path()
+    private val leftBeamPath = Path()
+    private val rightBeamPath = Path()
     private val rectF = RectF()
     private val srcRect = Rect()
     private val dstRect = RectF()
+    private val bottomGradPaint = Paint()
+    private var lastHeight: Float = 0f
 
     private val roadPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val nightTintPaint = Paint().apply { color = Color.argb(82, 4, 8, 18) }
@@ -62,9 +66,14 @@ class LiveCarCanvasView @JvmOverloads constructor(
     }
 
     fun setTelemetry(speedKmh: Float, nightLightsOn: Boolean, openDoorCode: String?) {
+        val wasAnimating = this.speedKmh >= 3f || this.openDoorCode != null || this.nightLightsOn
         this.speedKmh = speedKmh.coerceAtLeast(0f)
         this.nightLightsOn = nightLightsOn
         this.openDoorCode = openDoorCode
+        val willAnimate = this.speedKmh >= 3f || this.openDoorCode != null || this.nightLightsOn
+        if (!wasAnimating && willAnimate) {
+            lastFrameMs = System.currentTimeMillis()
+        }
         invalidate()
     }
 
@@ -87,13 +96,14 @@ class LiveCarCanvasView @JvmOverloads constructor(
         canvas.save()
         canvas.clipPath(clipPath)
 
-        val bmp = if (openDoorCode != null) studioBmp else roadBmp
+        val door = openDoorCode
+        val bmp = if (door != null) studioBmp else roadBmp
         srcRect.set(0, 0, bmp.width, bmp.height)
         dstRect.set(0f, 0f, w, h)
         canvas.drawBitmap(bmp, srcRect, dstRect, roadPaint)
 
-        if (openDoorCode != null) {
-            drawDoorOpenFx(canvas, w, h, openDoorCode!!)
+        if (door != null) {
+            drawDoorOpenFx(canvas, w, h, door)
         } else {
             if (nightLightsOn) {
                 canvas.drawRect(0f, 0f, w, h, nightTintPaint)
@@ -105,25 +115,26 @@ class LiveCarCanvasView @JvmOverloads constructor(
         }
 
         // Top & bottom subtle gradient for HUD text contrast
-        val bottomGrad = Paint().apply {
-            shader = LinearGradient(
+        if (lastHeight != h) {
+            lastHeight = h
+            bottomGradPaint.shader = LinearGradient(
                 0f, h * 0.68f, 0f, h,
                 Color.TRANSPARENT, Color.argb(225, 4, 8, 15), Shader.TileMode.CLAMP
             )
         }
-        canvas.drawRect(0f, h * 0.68f, w, h, bottomGrad)
+        canvas.drawRect(0f, h * 0.68f, w, h, bottomGradPaint)
         canvas.restore()
 
         // Outer neon border
         borderPaint.color = when {
-            openDoorCode != null -> Color.parseColor("#FF4D6D")
+            door != null -> Color.parseColor("#FF4D6D")
             nightLightsOn -> Color.parseColor("#00D4FF")
             else -> Color.parseColor("#2E4C6C")
         }
         canvas.drawRoundRect(2f, 2f, w - 2f, h - 2f, 36f, 36f, borderPaint)
 
         // Keep 60fps animation running when driving, night mode, or door open
-        if (speedKmh >= 3f || openDoorCode != null || nightLightsOn) {
+        if (speedKmh >= 3f || door != null || nightLightsOn) {
             postInvalidateOnAnimation()
         }
     }
@@ -140,22 +151,24 @@ class LiveCarCanvasView @JvmOverloads constructor(
         beamPaint.color = Color.argb((105 * pulse).toInt(), 195, 236, 255)
 
         // Volumetric left & right headlight road beams
-        val leftBeam = Path().apply {
+        leftBeamPath.apply {
+            reset()
             moveTo(lhX, lhY)
             lineTo(0f, h * 0.70f)
             lineTo(0f, h)
             lineTo(w * 0.28f, h)
             close()
         }
-        val rightBeam = Path().apply {
+        rightBeamPath.apply {
+            reset()
             moveTo(rhX, rhY)
             lineTo(w * 0.16f, h)
             lineTo(w * 0.62f, h)
             lineTo(w * 0.70f, h * 0.76f)
             close()
         }
-        canvas.drawPath(leftBeam, beamPaint)
-        canvas.drawPath(rightBeam, beamPaint)
+        canvas.drawPath(leftBeamPath, beamPaint)
+        canvas.drawPath(rightBeamPath, beamPaint)
 
         // Crisp LED headlight & fog lamp core flares
         canvas.drawOval(lhX - w * 0.040f, lhY - h * 0.018f, lhX + w * 0.040f, lhY + h * 0.018f, flarePaint)
