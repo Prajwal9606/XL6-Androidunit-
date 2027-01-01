@@ -52,6 +52,10 @@ class LauncherPrefs(context: Context) {
         get() = prefs.getBoolean("manual_lights_on", false)
         set(v) = prefs.edit().putBoolean("manual_lights_on", v).apply()
 
+    var lockSystemLandscape: Boolean
+        get() = prefs.getBoolean("lock_system_landscape", true)
+        set(v) = prefs.edit().putBoolean("lock_system_landscape", v).apply()
+
     fun getSlotPackage(slotKey: String): String? = prefs.getString("slot_$slotKey", null)
 
     fun setSlotPackage(slotKey: String, pkg: String?) {

@@ -1,0 +1,20 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+.kotlin/
+.build-outputs/
+local.properties
+
+# AI Studio / local workspace artifacts
+.aistudio/
+public/
+*.zip
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+
+# Signing keys generated locally
+debug.keystore

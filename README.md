@@ -1,10 +1,10 @@
 # XL6 Black Diamond Launcher (v2.0 — Worldtech T100 / Android 10 QP1A)
 
-Custom minimal Car Launcher built specifically for your black **Maruti Suzuki Nexa XL6 (`KA 71 M 2676`)** on **Worldtech Diamond 2K** (`1280×720`, `T100 / A100`, real Android 10 `QP1A.191105.004`).
+Custom minimal Car Launcher built specifically for your black **Maruti Suzuki Nexa XL6** on **Worldtech Diamond 2K** (`1280×720`, `T100 / A100`, real Android 10 `QP1A.191105.004`).
 
 ## What's Inside
 1. **XL6 Boot Animation + Deep Male "Suzuki Airlines" Voice** (`res/raw/xl6_welcome_voice.wav`):
-   - Plays automatically on startup with your black studio XL6 (`KA 71 M 2676`).
+   - Plays automatically on startup with your black studio XL6.
    - **Swap the entire voice anytime**: Tap **SET** on the top right to pick *any* custom `.mp3`/`.wav` file from your USB/storage OR type any custom greeting for deep-pitch TTS!
 2. **Live Animated XL6 Dashboard (`LiveCarCanvasView`)**:
    - Your black XL6 driving on the road with GPS speed-reactive road motion lines.

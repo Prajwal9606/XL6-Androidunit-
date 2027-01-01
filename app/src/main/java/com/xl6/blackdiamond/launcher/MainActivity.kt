@@ -9,16 +9,25 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.location.Address
+import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.AudioManager
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.format.DateFormat
 import android.view.KeyEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.widget.EditText
 import android.widget.ImageView
@@ -27,6 +36,9 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -39,15 +51,13 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private lateinit var audioManager: AudioManager
     private var locationManager: LocationManager? = null
 
-    private lateinit var tvClock: TextView
-    private lateinit var tvDate: TextView
+    private lateinit var topBar: View
     private lateinit var tvSpeed: TextView
     private lateinit var tvStatusSub: TextView
     private lateinit var tvTrip: TextView
-    private lateinit var tvMode: TextView
-    private lateinit var tvLightsPill: TextView
     private lateinit var tvDoorBanner: TextView
     private lateinit var liveCarView: LiveCarCanvasView
+    private lateinit var drivingVideoView: TextureView
 
     private lateinit var bootOverlay: View
     private lateinit var ivBootLogo: ImageView
@@ -57,9 +67,42 @@ class MainActivity : AppCompatActivity(), LocationListener {
     private var lastLocation: Location? = null
     private var tripMeters: Float = 0f
     private var currentSpeedKmh: Float = 0f
+    private var canSpeedKmh: Float? = null
     private var activeDoorOpen: String? = null
-    private var demoStateIndex: Int = 0
     private var gpsActive: Boolean = false
+    private var currentLocationText: String? = null
+    private var lastGeocodedLocation: Location? = null
+    private var lastGeocodeAttemptMs: Long = 0L
+    @Volatile
+    private var isGeocoding: Boolean = false
+    private var lastAppliedBrightness: Float = -2f
+
+    private var drivingPlayer: MediaPlayer? = null
+    private var videoSurface: Surface? = null
+    private var videoPrepared: Boolean = false
+    private var videoPreparing: Boolean = false
+    private var videoWantPlay: Boolean = false
+    private var videoFrameReady: Boolean = false
+    private var videoWidth: Int = 1280
+    private var videoHeight: Int = 720
+    private var videoRetryCount: Int = 0
+    private val retryVideoRunnable = Runnable {
+        if (videoWantPlay && !isFinishing && !isDestroyed && drivingPlayer == null && drivingVideoView.isAvailable) {
+            drivingVideoView.surfaceTexture?.let { prepareDrivingVideo(it) }
+        }
+    }
+    private val hideVideoRunnable = Runnable {
+        if (!videoWantPlay && !isFinishing && !isDestroyed) {
+            val player = drivingPlayer
+            if (player != null && videoPrepared && player.isPlaying) {
+                runCatching { player.pause() }
+            }
+            if (drivingVideoView.visibility != View.GONE) {
+                drivingVideoView.visibility = View.GONE
+            }
+            videoFrameReady = false
+        }
+    }
 
     // Listens for Maruti Suzuki CAN-bus door broadcasts on T100/Allwinner head units
     private val canDoorReceiver = object : BroadcastReceiver() {
@@ -81,20 +124,29 @@ class MainActivity : AppCompatActivity(), LocationListener {
         }
     }
 
+    // Listens for real CAN-bus speed broadcasts on compatible head units
+    private val canTelemetryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.hasExtra("speed")) {
+                val s = intent.getIntExtra("speed", -1)
+                canSpeedKmh = if (s >= 0) s.toFloat() else null
+                updateCarVisuals()
+            }
+        }
+    }
+
     private val clockRunnable = object : Runnable {
         override fun run() {
-            val now = Date()
-            val timePattern = if (DateFormat.is24HourFormat(this@MainActivity)) "HH:mm" else "hh:mm"
-            tvClock.text = SimpleDateFormat(timePattern, Locale.getDefault()).format(now)
-            tvDate.text = SimpleDateFormat("EEE, dd MMM", Locale.getDefault()).format(now)
             updateCarVisuals()
-            handler.postDelayed(this, 2000L)
+            handler.postDelayed(this, 15000L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LandscapeLockHelper.lockActivity(this)
         setContentView(R.layout.activity_main)
+        applyImmersiveFullscreen()
 
         prefs = LauncherPrefs(this)
         voiceManager = VoiceManager(this, prefs)
@@ -116,76 +168,51 @@ class MainActivity : AppCompatActivity(), LocationListener {
     }
 
     private fun bindViews() {
-        tvClock = findViewById(R.id.tvClock)
-        tvDate = findViewById(R.id.tvDate)
+        topBar = findViewById(R.id.topBar)
         tvSpeed = findViewById(R.id.tvSpeed)
         tvStatusSub = findViewById(R.id.tvStatusSub)
         tvTrip = findViewById(R.id.tvTrip)
-        tvMode = findViewById(R.id.tvMode)
-        tvLightsPill = findViewById(R.id.tvLightsPill)
         tvDoorBanner = findViewById(R.id.tvDoorBanner)
         liveCarView = findViewById(R.id.liveCarView)
+        drivingVideoView = findViewById(R.id.drivingVideoView)
         bootOverlay = findViewById(R.id.bootSplashOverlay)
         ivBootLogo = findViewById(R.id.ivBootLogo)
         tvBootSubtitle = findViewById(R.id.tvBootSubtitle)
+        setupDrivingVideo()
     }
 
     private fun setupListeners() {
         bootOverlay.setOnClickListener { hideBootSequence() }
 
-        // Top bar pills
-        tvLightsPill.setOnClickListener {
-            prefs.autoNightLights = false
-            prefs.manualLightsOn = !prefs.manualLightsOn
-            updateCarVisuals()
-        }
-        findViewById<View>(R.id.btnHotspotTop).setOnClickListener {
-            PackageResolver.openHotspotSettings(this)
-        }
+        // SET auto-hides once XL6 is set as Default Home Launcher; long-press XL6 badge still opens Settings
         findViewById<View>(R.id.btnSettings).setOnClickListener {
             showSettingsDialog()
         }
-
-        // Tap car panel to cycle live preview states (Normal -> Night Lights -> Door Open -> Clear)
-        liveCarView.setOnClickListener {
-            demoStateIndex = (demoStateIndex + 1) % 4
-            when (demoStateIndex) {
-                0 -> { activeDoorOpen = null; prefs.autoNightLights = true; prefs.manualLightsOn = false }
-                1 -> { activeDoorOpen = null; prefs.autoNightLights = false; prefs.manualLightsOn = true }
-                2 -> { activeDoorOpen = "FR" }
-                3 -> { activeDoorOpen = null; prefs.autoNightLights = true }
-            }
-            updateCarVisuals()
+        findViewById<View>(R.id.tvXl6Badge).setOnLongClickListener {
+            showSettingsDialog()
+            true
         }
 
-        // Built-in Android Auto (no ZLINK!)
+        // Open Android Auto directly (wireless receiver auto-starts; Hotspot button is inside)
         findViewById<View>(R.id.tileAndroidAuto).setOnClickListener {
-            startActivity(Intent(this, AndroidAutoActivity::class.java))
+            val aaIntent = Intent(this, AndroidAutoActivity::class.java).apply {
+                putExtra(AndroidAutoActivity.EXTRA_AUTO_START_WIRELESS, true)
+            }
+            startActivity(aaIntent)
         }
 
-        // Phone, Maps, Radio, Hotspot, Apps
-        findViewById<View>(R.id.tilePhone).setOnClickListener {
-            PackageResolver.launchSlot(this, prefs, LauncherPrefs.SLOT_CALL)
-        }
-        findViewById<View>(R.id.tileMaps).setOnClickListener {
-            PackageResolver.launchSlot(this, prefs, LauncherPrefs.SLOT_NAV)
-        }
-        findViewById<View>(R.id.tileRadio).setOnClickListener {
-            PackageResolver.launchSlot(this, prefs, LauncherPrefs.SLOT_RADIO)
-        }
-        findViewById<View>(R.id.tileHotspot).setOnClickListener {
-            PackageResolver.openHotspotSettings(this)
-        }
-        findViewById<View>(R.id.tileApps).setOnClickListener {
-            AppDrawerDialog(this, prefs).show()
-        }
-
-        // Music bar
-        findViewById<View>(R.id.btnMediaPrev).setOnClickListener { sendMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS) }
-        findViewById<View>(R.id.btnMediaPlayPause).setOnClickListener { sendMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) }
-        findViewById<View>(R.id.btnMediaNext).setOnClickListener { sendMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT) }
-        findViewById<View>(R.id.cardMusic).setOnClickListener {
-            PackageResolver.launchSlot(this, prefs, LauncherPrefs.SLOT_MUSIC)
+        // Tap TRIP pill to confirm resetting trip distance
+        findViewById<View>(R.id.btnTripPill).setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Reset Trip")
+                .setMessage("Clear current trip distance (${tvTrip.text})?")
+                .setPositiveButton("Reset") { _, _ ->
+                    tripMeters = 0f
+                    tvTrip.text = "0.0 km"
+                    Toast.makeText(this, "Trip reset to 0.0 km", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 
@@ -195,10 +222,15 @@ class MainActivity : AppCompatActivity(), LocationListener {
     }
 
     private fun updateCarVisuals() {
+        val displayedSpeed = canSpeedKmh ?: currentSpeedKmh
         val lightsOn = if (prefs.autoNightLights) isNightHour() else prefs.manualLightsOn
-        liveCarView.setTelemetry(currentSpeedKmh, lightsOn, activeDoorOpen)
+        applyNightBrightness(lightsOn && prefs.autoNightLights)
+        liveCarView.setTelemetry(displayedSpeed, lightsOn, activeDoorOpen)
+        val shouldPlayVideo = displayedSpeed >= 3f && activeDoorOpen == null
+        updateDrivingVideoState(shouldPlayVideo)
 
-        tvSpeed.text = currentSpeedKmh.toInt().toString()
+        tvSpeed.text = displayedSpeed.toInt().toString()
+
         if (activeDoorOpen != null) {
             val doorName = when (activeDoorOpen) {
                 "FL" -> "FRONT LEFT DOOR OPEN"
@@ -208,17 +240,206 @@ class MainActivity : AppCompatActivity(), LocationListener {
                 else -> "BOOT / TAILGATE OPEN"
             }
             tvDoorBanner.text = doorName
-            tvDoorBanner.visibility = View.VISIBLE
-            tvStatusSub.text = if (currentSpeedKmh >= 3f) "MOVING • DOOR OPEN" else "PARKED"
-            tvMode.text = "ALERT"
-            tvLightsPill.text = "DOOR OPEN"
+            if (tvDoorBanner.visibility != View.VISIBLE) {
+                tvDoorBanner.alpha = 0f
+                tvDoorBanner.visibility = View.VISIBLE
+                tvDoorBanner.animate().alpha(1f).setDuration(220L).start()
+            }
+            tvStatusSub.text = if (displayedSpeed >= 3f) "MOVING • DOOR OPEN" else "PARKED"
         } else {
-            tvDoorBanner.visibility = View.GONE
-            val gpsLabel = if (gpsActive) "GPS ACTIVE" else "GPS STANDBY"
-            tvStatusSub.text = if (lightsOn) "DRIVING • LIGHTS ON" else gpsLabel
-            tvMode.text = if (lightsOn) "NIGHT" else "CITY"
-            tvLightsPill.text = if (lightsOn) "LIGHTS ON" else "LIGHTS AUTO"
+            if (tvDoorBanner.visibility == View.VISIBLE) {
+                tvDoorBanner.animate().alpha(0f).setDuration(180L).withEndAction {
+                    if (activeDoorOpen == null && !isFinishing && !isDestroyed) {
+                        tvDoorBanner.visibility = View.GONE
+                    }
+                }.start()
+            }
+            val gpsLabel = when {
+                !currentLocationText.isNullOrBlank() -> "GPS: $currentLocationText"
+                canSpeedKmh != null -> "CAN LIVE"
+                gpsActive -> "GPS: Locating..."
+                else -> "GPS: Waiting..."
+            }
+            tvStatusSub.text = if (lightsOn && currentLocationText.isNullOrBlank()) "$gpsLabel • LIGHTS" else gpsLabel
         }
+    }
+
+    private fun applyNightBrightness(dimForNight: Boolean) {
+        val target = if (dimForNight) 0.38f else -1f
+        if (lastAppliedBrightness == target) return
+        lastAppliedBrightness = target
+        val lp = window.attributes
+        lp.screenBrightness = target
+        window.attributes = lp
+    }
+
+    private fun isDefaultHomeLauncher(): Boolean {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        return resolved?.activityInfo?.packageName == packageName
+    }
+
+    private fun updateSettingsVisibility() {
+        topBar.visibility = if (isDefaultHomeLauncher()) View.GONE else View.VISIBLE
+    }
+
+    private fun setupDrivingVideo() {
+        drivingVideoView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val w = right - left
+            val h = bottom - top
+            if (w > 0 && h > 0 && (w != (oldRight - oldLeft) || h != (oldBottom - oldTop))) {
+                updateVideoCropTransform(w, h)
+            }
+        }
+        drivingVideoView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                updateVideoCropTransform(width, height)
+                prepareDrivingVideo(surface)
+            }
+
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                updateVideoCropTransform(width, height)
+            }
+
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                releaseDrivingVideo()
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                if (!videoFrameReady && videoWantPlay) {
+                    videoFrameReady = true
+                    liveCarView.setVideoOverlayActive(true)
+                }
+            }
+        }
+    }
+
+    private fun prepareDrivingVideo(surfaceTexture: SurfaceTexture) {
+        if (drivingPlayer != null || videoPreparing) return
+        videoPreparing = true
+        videoPrepared = false
+        videoFrameReady = false
+        val surface = Surface(surfaceTexture)
+        videoSurface = surface
+        runCatching {
+            val mp = MediaPlayer()
+            val uri = Uri.parse("android.resource://$packageName/${R.raw.xl6_driving_video}")
+            mp.setDataSource(this, uri)
+            mp.setSurface(surface)
+            mp.isLooping = true
+            mp.setVolume(0f, 0f)
+            mp.setOnVideoSizeChangedListener { _, w, h ->
+                if (w > 0 && h > 0) {
+                    videoWidth = w
+                    videoHeight = h
+                    updateVideoCropTransform(drivingVideoView.width, drivingVideoView.height)
+                }
+            }
+            mp.setOnInfoListener { _, what, _ ->
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START && videoWantPlay) {
+                    videoFrameReady = true
+                    liveCarView.setVideoOverlayActive(true)
+                }
+                false
+            }
+            mp.setOnPreparedListener { player ->
+                videoPreparing = false
+                videoPrepared = true
+                videoRetryCount = 0
+                if (isFinishing || isDestroyed) {
+                    releaseDrivingVideo()
+                    return@setOnPreparedListener
+                }
+                updateVideoCropTransform(drivingVideoView.width, drivingVideoView.height)
+                if (videoWantPlay) {
+                    runCatching { player.start() }
+                }
+            }
+            mp.setOnCompletionListener { player ->
+                if (videoWantPlay && !isFinishing && !isDestroyed) {
+                    runCatching {
+                        player.seekTo(0)
+                        player.start()
+                    }
+                }
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                releaseDrivingVideo()
+                liveCarView.setVideoOverlayActive(false)
+                if (videoWantPlay && videoRetryCount < 3) {
+                    videoRetryCount++
+                    handler.removeCallbacks(retryVideoRunnable)
+                    handler.postDelayed(retryVideoRunnable, 1500L)
+                } else {
+                    drivingVideoView.visibility = View.GONE
+                }
+                true
+            }
+            drivingPlayer = mp
+            mp.prepareAsync()
+        }.onFailure {
+            releaseDrivingVideo()
+        }
+    }
+
+    private fun updateDrivingVideoState(shouldPlay: Boolean) {
+        videoWantPlay = shouldPlay
+        drivingVideoView.keepScreenOn = shouldPlay
+        if (shouldPlay) {
+            handler.removeCallbacks(hideVideoRunnable)
+            if (drivingVideoView.visibility != View.VISIBLE) {
+                drivingVideoView.visibility = View.VISIBLE
+            }
+            val player = drivingPlayer
+            if (player != null && videoPrepared) {
+                if (!player.isPlaying) {
+                    runCatching { player.start() }
+                }
+                if (videoFrameReady) {
+                    liveCarView.setVideoOverlayActive(true)
+                }
+            } else if (player == null && drivingVideoView.isAvailable) {
+                drivingVideoView.surfaceTexture?.let { prepareDrivingVideo(it) }
+            }
+        } else {
+            handler.removeCallbacks(retryVideoRunnable)
+            videoRetryCount = 0
+            liveCarView.setVideoOverlayActive(false)
+            // Keep video rendering briefly while LiveCarCanvasView smoothly crossfades back in
+            handler.removeCallbacks(hideVideoRunnable)
+            handler.postDelayed(hideVideoRunnable, 340L)
+        }
+    }
+
+    private fun updateVideoCropTransform(viewW: Int, viewH: Int) {
+        if (viewW <= 0 || viewH <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+        val scaleX: Float
+        val scaleY: Float
+        val viewRatio = viewW.toFloat() / viewH.toFloat()
+        val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+        if (videoRatio > viewRatio) {
+            scaleX = videoRatio / viewRatio
+            scaleY = 1f
+        } else {
+            scaleX = 1f
+            scaleY = viewRatio / videoRatio
+        }
+        val matrix = Matrix()
+        matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+        drivingVideoView.setTransform(matrix)
+    }
+
+    private fun releaseDrivingVideo() {
+        videoPreparing = false
+        videoPrepared = false
+        videoFrameReady = false
+        liveCarView.setVideoOverlayActive(false)
+        runCatching { drivingPlayer?.stop() }
+        runCatching { drivingPlayer?.release() }
+        drivingPlayer = null
+        runCatching { videoSurface?.release() }
+        videoSurface = null
     }
 
     private fun playBootSequence() {
@@ -284,14 +505,20 @@ class MainActivity : AppCompatActivity(), LocationListener {
             "mute" -> "Muted"
             else -> "Suzuki Airlines (Deep Male)"
         }
+        val lockStatus = when {
+            !prefs.lockSystemLandscape -> "OFF"
+            LandscapeLockHelper.canWriteSystemSettings(this) -> "ON"
+            else -> "TAP TO ENABLE"
+        }
         val items = arrayOf(
             "Set XL6 as Default Home Launcher",
             "Replay Boot Logo & Voice Now",
-            "Boot Voice: $voiceLabel (Change Voice)",
+            "Boot Voice: $voiceLabel (Mute / Unmute)",
             "Pick Custom Voice Audio File (.mp3 / .wav)",
             "Type Custom Boot Greeting (Deep Male TTS)",
             "Reset Voice to Default Suzuki Airlines",
             "Auto Night Headlights: ${if (prefs.autoNightLights) "ON" else "MANUAL"}",
+            "Landscape Lock (All Apps): $lockStatus",
             "Open Hotspot Settings (Fix Auto-Off)"
         )
         AlertDialog.Builder(this)
@@ -337,7 +564,26 @@ class MainActivity : AppCompatActivity(), LocationListener {
                         prefs.autoNightLights = !prefs.autoNightLights
                         updateCarVisuals()
                     }
-                    7 -> PackageResolver.openHotspotSettings(this)
+                    7 -> {
+                        if (!LandscapeLockHelper.canWriteSystemSettings(this)) {
+                            prefs.lockSystemLandscape = true
+                            Toast.makeText(
+                                this,
+                                "Allow 'Modify system settings' so XL6 can keep landscape locked for all apps.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            LandscapeLockHelper.openWriteSettingsScreen(this)
+                        } else {
+                            prefs.lockSystemLandscape = !prefs.lockSystemLandscape
+                            if (prefs.lockSystemLandscape) {
+                                LandscapeLockHelper.applySystemLandscapeLock(this)
+                                Toast.makeText(this, "Landscape lock enabled for all apps.", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(this, "System landscape lock turned off.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    8 -> PackageResolver.openHotspotSettings(this)
                 }
             }
             .setNegativeButton("Close", null)
@@ -380,14 +626,24 @@ class MainActivity : AppCompatActivity(), LocationListener {
     }
 
     private fun registerCanDoorReceiver() {
-        val filter = IntentFilter().apply {
+        val doorFilter = IntentFilter().apply {
             addAction("com.xl6.CAN_DOOR_STATUS")
             addAction("com.syu.canbus.door")
             addAction("com.tw.canbus.door")
             addAction("com.xyauto.canbus.door")
             addAction("com.ts.canbus.door")
         }
-        ContextCompat.registerReceiver(this, canDoorReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        ContextCompat.registerReceiver(this, canDoorReceiver, doorFilter, ContextCompat.RECEIVER_EXPORTED)
+
+        val telemetryFilter = IntentFilter().apply {
+            addAction("com.xl6.CAN_TELEMETRY")
+            addAction("com.xl6.CAN_RPM")
+            addAction("com.syu.canbus.info")
+            addAction("com.tw.canbus.info")
+            addAction("com.xyauto.canbus.info")
+            addAction("com.ts.canbus.info")
+        }
+        ContextCompat.registerReceiver(this, canTelemetryReceiver, telemetryFilter, ContextCompat.RECEIVER_EXPORTED)
     }
 
     private fun sendMediaKey(keyCode: Int) {
@@ -399,8 +655,9 @@ class MainActivity : AppCompatActivity(), LocationListener {
 
     @SuppressLint("MissingPermission")
     private fun startGpsIfPermitted() {
-        val ok = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!ok) {
+        val fineOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarseOk = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fineOk && !coarseOk) {
             gpsActive = false
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), 1001)
             return
@@ -408,12 +665,27 @@ class MainActivity : AppCompatActivity(), LocationListener {
         val lm = locationManager ?: return
         gpsActive = runCatching {
             lm.removeUpdates(this)
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            var enabledAny = false
+            if (fineOk && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0.5f, this)
-                true
-            } else {
-                false
+                enabledAny = true
             }
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 25f, this)
+                enabledAny = true
+            }
+            // Seed immediately with the most recent cached real location so the place name shows right away
+            val lastGps = if (fineOk) lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) else null
+            val lastNet = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            val bestLast = when {
+                lastGps != null && lastNet != null -> if (lastGps.time >= lastNet.time) lastGps else lastNet
+                else -> lastGps ?: lastNet
+            }
+            if (bestLast != null) {
+                lastLocation = bestLast
+                maybeReverseGeocode(bestLast)
+            }
+            enabledAny
         }.getOrDefault(false)
     }
 
@@ -426,37 +698,141 @@ class MainActivity : AppCompatActivity(), LocationListener {
     }
 
     override fun onLocationChanged(location: Location) {
-        val prev = lastLocation
-        if (prev != null && location.hasAccuracy() && location.accuracy < 35f) {
-            val d = prev.distanceTo(location)
-            if (d in 1.5f..500f) tripMeters += d
+        val isGpsFix = location.provider == LocationManager.GPS_PROVIDER
+        if (isGpsFix) {
+            val prev = lastLocation
+            if (prev != null && prev.provider == LocationManager.GPS_PROVIDER && location.hasAccuracy() && location.accuracy < 35f) {
+                val d = prev.distanceTo(location)
+                if (d in 1.5f..500f) tripMeters += d
+            }
+            lastLocation = location
+            currentSpeedKmh = if (location.hasSpeed() && location.speed > 0.5f) location.speed * 3.6f else 0f
+            tvTrip.text = String.format(Locale.getDefault(), "%.1f km", tripMeters / 1000f)
+        } else if (lastLocation == null || lastLocation?.provider != LocationManager.GPS_PROVIDER) {
+            lastLocation = location
         }
-        lastLocation = location
-        currentSpeedKmh = if (location.hasSpeed() && location.speed > 0.5f) location.speed * 3.6f else 0f
         gpsActive = true
-        tvTrip.text = String.format(Locale.getDefault(), "%.1f km", tripMeters / 1000f)
+        maybeReverseGeocode(location)
         updateCarVisuals()
     }
 
+    private fun maybeReverseGeocode(location: Location) {
+        val now = System.currentTimeMillis()
+        val lastGeo = lastGeocodedLocation
+        val movedEnough = lastGeo == null || lastGeo.distanceTo(location) >= 150f
+        val retryDue = (currentLocationText == null || isCoordFallback(currentLocationText)) && (now - lastGeocodeAttemptMs >= 30_000L)
+        if (isGeocoding || (!movedEnough && !retryDue)) return
+
+        // Show real coordinates immediately until a place name resolves (or if offline)
+        if (currentLocationText.isNullOrBlank()) {
+            currentLocationText = formatCoords(location)
+        }
+
+        if (!Geocoder.isPresent()) {
+            currentLocationText = formatCoords(location)
+            lastGeocodedLocation = Location(location)
+            lastGeocodeAttemptMs = now
+            return
+        }
+
+        isGeocoding = true
+        lastGeocodeAttemptMs = now
+        val targetLoc = Location(location)
+        val geocoder = Geocoder(this, Locale.getDefault())
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                geocoder.getFromLocation(targetLoc.latitude, targetLoc.longitude, 1) { addresses ->
+                    handleGeocodedAddresses(addresses, targetLoc)
+                }
+            }.onFailure {
+                isGeocoding = false
+            }
+        } else {
+            Thread {
+                val addresses = runCatching {
+                    @Suppress("DEPRECATION")
+                    geocoder.getFromLocation(targetLoc.latitude, targetLoc.longitude, 1)
+                }.getOrNull()
+                handleGeocodedAddresses(addresses, targetLoc)
+            }.start()
+        }
+    }
+
+    private fun handleGeocodedAddresses(addresses: List<Address>?, location: Location) {
+        val formatted = addresses?.firstOrNull()?.let { formatAddressLabel(it) } ?: formatCoords(location)
+        handler.post {
+            isGeocoding = false
+            if (isFinishing || isDestroyed) return@post
+            currentLocationText = formatted
+            lastGeocodedLocation = location
+            updateCarVisuals()
+        }
+    }
+
+    private fun formatAddressLabel(addr: Address): String? {
+        val area = addr.subLocality?.takeIf { it.isNotBlank() }
+            ?: addr.thoroughfare?.takeIf { it.isNotBlank() }
+            ?: addr.featureName?.takeIf { it.isNotBlank() && it.any { ch -> ch.isLetter() } }
+        val city = addr.locality?.takeIf { it.isNotBlank() }
+            ?: addr.subAdminArea?.takeIf { it.isNotBlank() }
+            ?: addr.adminArea?.takeIf { it.isNotBlank() }
+        return when {
+            area != null && city != null && !area.equals(city, ignoreCase = true) -> "$area, $city"
+            area != null -> area
+            city != null -> city
+            else -> null
+        }
+    }
+
+    private fun formatCoords(location: Location): String =
+        String.format(Locale.US, "%.4f, %.4f", location.latitude, location.longitude)
+
+    private fun isCoordFallback(text: String?): Boolean =
+        text != null && text.matches(Regex("""^-?\d+\.\d+,\s*-?\d+\.\d+$"""))
+
     override fun onResume() {
         super.onResume()
+        LandscapeLockHelper.lockActivity(this)
+        LandscapeLockHelper.applyIfEnabled(this, prefs)
+        applyImmersiveFullscreen()
+        updateSettingsVisibility()
         handler.removeCallbacks(clockRunnable)
         handler.post(clockRunnable)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersiveFullscreen()
+    }
+
+    private fun applyImmersiveFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(clockRunnable)
+        val player = drivingPlayer
+        if (player != null && videoPrepared && player.isPlaying) {
+            runCatching { player.pause() }
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         handler.removeCallbacksAndMessages(null)
+        releaseDrivingVideo()
         bootOverlay.animate().cancel()
         ivBootLogo.animate().cancel()
         tvBootSubtitle.animate().cancel()
         voiceManager.stop()
         runCatching { unregisterReceiver(canDoorReceiver) }
+        runCatching { unregisterReceiver(canTelemetryReceiver) }
         runCatching { locationManager?.removeUpdates(this) }
     }
 
